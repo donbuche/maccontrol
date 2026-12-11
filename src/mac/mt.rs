@@ -6,7 +6,8 @@ use crate::gestures::{Recognizer, Touch};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ type Callback = extern "C" fn(*mut c_void, *const MtTouch, i32, f64, i32) -> i32
 type CreateList = unsafe extern "C" fn() -> *const c_void;
 type Register = unsafe extern "C" fn(*const c_void, Callback);
 type StartDev = unsafe extern "C" fn(*const c_void, i32) -> i32;
+type StopDev = unsafe extern "C" fn(*const c_void) -> i32;
 type FamilyId = unsafe extern "C" fn(*const c_void, *mut i32) -> i32;
 
 static RECOGNIZERS: Mutex<Option<HashMap<usize, Recognizer>>> = Mutex::new(None);
@@ -100,35 +102,79 @@ extern "C" fn on_frame(device: *mut c_void, touches: *const MtTouch, n: i32, ts:
     0
 }
 
-pub fn start() {
-    unsafe {
+/// The device list currently registered (a retained CFArray, kept as an address), 0 if none.
+static DEVICES: Mutex<usize> = Mutex::new(0);
+
+struct Api {
+    create: CreateList,
+    register: Register,
+    unregister: Option<Register>,
+    startd: StartDev,
+    stopd: Option<StopDev>,
+    family: Option<FamilyId>,
+}
+
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
         let path = CString::new("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport").unwrap();
         let lib = libc::dlopen(path.as_ptr(), libc::RTLD_NOW);
         if lib.is_null() {
-            return;
+            return None;
         }
         let sym = |name: &str| {
             let c = CString::new(name).unwrap();
-            libc::dlsym(lib, c.as_ptr())
+            let p = libc::dlsym(lib, c.as_ptr());
+            if p.is_null() { None } else { Some(p) }
         };
-        let (create, register, startd) = (sym("MTDeviceCreateList"), sym("MTRegisterContactFrameCallback"), sym("MTDeviceStart"));
-        if create.is_null() || register.is_null() || startd.is_null() {
-            return;
+        Some(Api {
+            create: std::mem::transmute::<*mut c_void, CreateList>(sym("MTDeviceCreateList")?),
+            register: std::mem::transmute::<*mut c_void, Register>(sym("MTRegisterContactFrameCallback")?),
+            unregister: sym("MTUnregisterContactFrameCallback").map(|p| std::mem::transmute::<*mut c_void, Register>(p)),
+            startd: std::mem::transmute::<*mut c_void, StartDev>(sym("MTDeviceStart")?),
+            stopd: sym("MTDeviceStop").map(|p| std::mem::transmute::<*mut c_void, StopDev>(p)),
+            family: sym("MTDeviceGetFamilyID").map(|p| std::mem::transmute::<*mut c_void, FamilyId>(p)),
+        })
+    })
+    .as_ref()
+}
+
+/// Register the frame callback on every trackpad, replacing any devices registered before.
+/// macOS recreates the multitouch devices when the Mac wakes up (and when a trackpad is
+/// connected), and the old ones stop sending frames, so this runs again after every wake.
+fn register_devices() {
+    let Some(api) = api() else { return };
+    let mut current = DEVICES.lock().unwrap();
+    unsafe {
+        if *current != 0 {
+            let old = *current as *const c_void;
+            for i in 0..super::ffi::CFArrayGetCount(old) {
+                let dev = super::ffi::CFArrayGetValueAtIndex(old, i);
+                if let Some(un) = api.unregister {
+                    un(dev, on_frame);
+                }
+                if let Some(stop) = api.stopd {
+                    stop(dev);
+                }
+            }
+            super::ffi::CFRelease(old);
+            *current = 0;
         }
-        let family = sym("MTDeviceGetFamilyID");
-        let create: CreateList = std::mem::transmute(create);
-        let register: Register = std::mem::transmute(register);
-        let startd: StartDev = std::mem::transmute(startd);
-        let list = create();
+        // Touches in flight belonged to the old devices.
+        if let Some(map) = RECOGNIZERS.lock().unwrap().as_mut() {
+            map.clear();
+        }
+        engine().finger_count.store(0, Ordering::SeqCst);
+
+        let list = (api.create)();
         if list.is_null() {
+            engine().trackpads.store(0, Ordering::SeqCst);
             return;
         }
-        let count = super::ffi::CFArrayGetCount(list);
         let mut pads = 0;
-        for i in 0..count {
+        for i in 0..super::ffi::CFArrayGetCount(list) {
             let dev = super::ffi::CFArrayGetValueAtIndex(list, i);
-            if !family.is_null() {
-                let f: FamilyId = std::mem::transmute(family);
+            if let Some(f) = api.family {
                 let mut id = 0;
                 f(dev, &mut id);
                 // 112 and 113 are Magic Mice: their surface is not a trackpad.
@@ -136,10 +182,67 @@ pub fn start() {
                     continue;
                 }
             }
-            register(dev, on_frame);
-            startd(dev, 0);
+            (api.register)(dev, on_frame);
+            (api.startd)(dev, 0);
             pads += 1;
         }
+        *current = list as usize;
         engine().trackpads.store(pads, Ordering::SeqCst);
     }
+}
+
+/// How often the watcher checks for a wake or a change in the number of trackpads.
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// Wall-clock time beyond the monotonic time that means the Mac slept in between.
+const SLEEP_GAP: Duration = Duration::from_secs(3);
+/// Wait after a wake before registering again, so the devices are ready.
+const WAKE_SETTLE: Duration = Duration::from_secs(1);
+
+/// Number of multitouch devices macOS reports right now (trackpads and Magic Mice).
+fn device_count() -> isize {
+    let Some(api) = api() else { return 0 };
+    unsafe {
+        let list = (api.create)();
+        if list.is_null() {
+            return 0;
+        }
+        let n = super::ffi::CFArrayGetCount(list);
+        super::ffi::CFRelease(list);
+        n
+    }
+}
+
+fn registered_count() -> isize {
+    let current = *DEVICES.lock().unwrap();
+    if current == 0 { 0 } else { unsafe { super::ffi::CFArrayGetCount(current as *const c_void) } }
+}
+
+pub fn start() {
+    register_devices();
+    // Instant (mach_absolute_time) stops while the Mac sleeps and the wall clock doesn't, so a
+    // gap between them means it woke up: register the new devices.
+    std::thread::Builder::new()
+        .name("multitouch-watch".into())
+        .spawn(|| {
+            let mut mono = Instant::now();
+            let mut wall = SystemTime::now();
+            let mut ticks = 0u32;
+            loop {
+                std::thread::sleep(WATCH_INTERVAL);
+                let (m, w) = (Instant::now(), SystemTime::now());
+                let slept = w.duration_since(wall).unwrap_or_default().saturating_sub(m - mono) > SLEEP_GAP;
+                ticks = ticks.wrapping_add(1);
+                if slept {
+                    std::thread::sleep(WAKE_SETTLE);
+                    super::log::write("multitouch: woke up, registering the trackpads again");
+                    register_devices();
+                } else if ticks % 5 == 0 && device_count() != registered_count() {
+                    super::log::write("multitouch: trackpads changed, registering again");
+                    register_devices();
+                }
+                mono = Instant::now();
+                wall = SystemTime::now();
+            }
+        })
+        .ok();
 }
